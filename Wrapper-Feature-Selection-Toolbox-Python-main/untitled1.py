@@ -1,205 +1,158 @@
-import os
-# === SETUP RESULTS DIRECTORY ===
-results_dir = "/content/drive/MyDrive/res_folder"
-os.makedirs(results_dir, exist_ok=True)
-
-# === IMPORT LIBRARIES ===
+import os, json, random, itertools
+from time import perf_counter
+from importlib import import_module
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from time import time
+from scipy import stats
+from sklearn.decomposition import PCA
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import MinMaxScaler
-
-# === CLASSIFIERS ===
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.naive_bayes import GaussianNB
+from sklearn.svm import SVC
+from sklearn.metrics import (confusion_matrix, accuracy_score, f1_score, precision_score,
+                             recall_score, cohen_kappa_score, roc_auc_score,
+                             average_precision_score, brier_score_loss)
 
-from sklearn.metrics import (
-    confusion_matrix, roc_auc_score, f1_score,
-    precision_score, recall_score, cohen_kappa_score,
-    roc_curve
-)
+# ================= SETTINGS (change these) =================
+dbName      = "Database.csv"      # features, last column = label (0/1)
+OPTIMIZER   = "gwo"               # gwo, hho, pso, woa, ga
+results_dir = "/content/drive/MyDrive/nested_CPB_gwo"   # new folder for every run type
+SEEDS       = [42, 123, 2024, 777, 999]
+N_SPLITS    = 10
+INNER_CV    = 10                  # CV used inside the fitness function
+N, T        = 10, 10              # wolves, iterations (as written in the paper)
+# ===========================================================
 
-import glob
+os.makedirs(results_dir, exist_ok=True)
+jfs = import_module(f"FS.{OPTIMIZER}").jfs
 
-# === PARAMETERS ===
-ModelName = "GWO"
-CFName = "SVM"     # choose: "LR", "DT", "NB", "KNN", "SVM", "RandomForest"
-dbName = 'Database.csv'
-
-N, T, k = 10, 10, 5
-
-# === LOAD DATA ===
 ds = pd.read_csv(dbName)
-X = MinMaxScaler().fit_transform(ds.iloc[:, :-1].values)
+X = ds.iloc[:, :-1].values.astype(np.float32)
 y = ds.iloc[:, -1].astype(int).values
+print("Images:", len(y), "| per class:", np.bincount(y))   # check against your paper
 
-# === FEATURE SELECTION ===
-print("Performing feature selection...")
-from FS.gwo import jfs   # GWO optimizer
 
-opts = {'k': k, 'fold': None, 'N': N, 'T': T, 'CFName': CFName}
+def evaluate(model, X_train, y_train, X_test, y_test):
+    start = perf_counter()
+    model.fit(X_train, y_train)
+    fit_s = perf_counter() - start
+    start = perf_counter()
+    y_pred = model.predict(X_test)
+    ms_per_image = 1000 * (perf_counter() - start) / len(y_test)
+    y_prob = model.predict_proba(X_test)[:, 1]
+    tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
+    metrics = dict(
+        Accuracy=accuracy_score(y_test, y_pred),
+        F1=f1_score(y_test, y_pred, zero_division=0),
+        Precision=precision_score(y_test, y_pred, zero_division=0),
+        Recall=recall_score(y_test, y_pred, zero_division=0),
+        Specificity=tn / (tn + fp),
+        Kappa=cohen_kappa_score(y_test, y_pred),
+        ROC_AUC=roc_auc_score(y_test, y_prob),
+        AP=average_precision_score(y_test, y_prob),
+        Brier=brier_score_loss(y_test, y_prob),
+        TN=int(tn), FP=int(fp), FN=int(fn), TP=int(tp),
+        Fit_s=fit_s, Classifier_ms_per_image=ms_per_image)
+    return {k: float(v) for k, v in metrics.items()}, y_prob
 
-start_time = time()
-fmdl = jfs(X, y, opts)
-fs_time = time() - start_time
 
-selected_features = fmdl['sf']
-X_reduced = X[:, selected_features]
+def run_fold(seed, fold, train_idx, test_idx):
+    path = os.path.join(results_dir, f"seed{seed}_fold{fold}.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
 
-# === SAVE CONVERGENCE CURVE ===
-curve = fmdl['c'].reshape(-1)
-generations = np.arange(1, len(curve)+1)
+    random.seed(seed)
+    np.random.seed(seed)
 
-plt.figure(figsize=(6, 5))
-plt.plot(generations, curve, marker='o')
-plt.title(f'{ModelName} Convergence Curve')
-plt.xlabel('Generation')
-plt.ylabel('Fitness')
-plt.grid(True)
-plt.tight_layout()
-plt.savefig(os.path.join(results_dir, 'convergence_curve.pdf'))
-plt.show()
-
-# === STRATIFIED 10-FOLD CROSS-VALIDATION ===
-skf = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
-
-for i, (train_idx, test_idx) in enumerate(skf.split(X_reduced, y), 1):
-    fold_pred_path = os.path.join(results_dir, f"fold_{i}.csv")
-    fold_metric_path = os.path.join(results_dir, f"fold_{i}_metrics.csv")
-
-    if os.path.exists(fold_pred_path) and os.path.exists(fold_metric_path):
-        print(f"⏭️ Fold {i} already computed, skipping...")
-        continue
-
-    print(f"\n▶️ Fold {i}")
-    X_train, X_test = X_reduced[train_idx], X_reduced[test_idx]
+    # 1) scaler learns from training data only
+    scaler = MinMaxScaler().fit(X[train_idx])
+    X_train, X_test = scaler.transform(X[train_idx]), scaler.transform(X[test_idx])
     y_train, y_test = y[train_idx], y[test_idx]
 
-    # === CHOOSE CLASSIFIER ===
-    if CFName == "KNN":
-        from sklearn.neighbors import KNeighborsClassifier
-        model = KNeighborsClassifier(n_neighbors=k)
-    elif CFName == "SVM":
-        from sklearn.svm import SVC
-        model = SVC(kernel="linear", probability=True)
-    elif CFName == "RandomForest":
-        from sklearn.ensemble import RandomForestClassifier
-        model = RandomForestClassifier()
-    else:
-        raise ValueError("Unsupported classifier: choose LR, DT, NB, KNN, SVM, RandomForest")
+    # 2) feature selection sees training data only
+    opts = {"N": N, "T": T, "k": 5, "CFName": "SVM", "cv": INNER_CV}
+    start = perf_counter()
+    result = jfs(X_train, y_train, opts)
+    select_s = perf_counter() - start
+    selected = np.asarray(result["sf"], dtype=int).reshape(-1)
+    d = len(selected)
 
-    # === TRAIN AND PREDICT ===
-    model.fit(X_train, y_train)
-    y_pred = model.predict(X_test)
+    # 3) all models use the same split
+    A, B = X_train[:, selected], X_test[:, selected]
+    rand = np.random.default_rng(1000 * seed + fold).choice(X.shape[1], d, replace=False)
+    pca = PCA(min(d, len(train_idx) - 1), random_state=seed).fit(X_train)
 
-    if hasattr(model, "predict_proba"):
-        y_score = model.predict_proba(X_test)[:, 1]
-    else:
-        y_score = y_pred
+    def svm():
+        return SVC(kernel="linear", probability=True, random_state=seed)
 
-    # === METRICS ===
-    acc = np.mean(y_test == y_pred)
-    cm = confusion_matrix(y_test, y_pred)
-    f1 = f1_score(y_test, y_pred)
-    prec = precision_score(y_test, y_pred)
-    rec = recall_score(y_test, y_pred)
-    spec = cm[1,1] / (cm[1,1] + cm[1,0]) if (cm[1,1] + cm[1,0]) > 0 else 0
-    kappa = cohen_kappa_score(y_test, y_pred)
-    roc_auc = roc_auc_score(y_test, y_score)
+    runs = {
+        "RGS":        (svm(), A, B),
+        "LR":         (LogisticRegression(max_iter=1000), A, B),
+        "DT":         (DecisionTreeClassifier(random_state=seed), A, B),
+        "NB":         (GaussianNB(), A, B),
+        "Full_SVM":   (svm(), X_train, X_test),
+        "Random_SVM": (svm(), X_train[:, rand], X_test[:, rand]),
+        "PCA_SVM":    (svm(), pca.transform(X_train), pca.transform(X_test)),
+    }
+    record = dict(seed=seed, fold=fold, n_train=len(train_idx), n_test=len(test_idx),
+                  n_features=d, select_s=select_s, selected=selected.tolist(),
+                  curve=np.asarray(result["c"]).reshape(-1).tolist(),
+                  test_idx=test_idx.tolist(), y_true=y_test.tolist(), models={}, probs={})
+    for name, (model, tr, te) in runs.items():
+        record["models"][name], prob = evaluate(model, tr, y_train, te, y_test)
+        record["probs"][name] = prob.tolist()
 
-    print(f"Acc: {acc:.4f}, F1: {f1:.4f}, Precision: {prec:.4f}, Recall: {rec:.4f}, "
-          f"Specificity: {spec:.4f}, Kappa: {kappa:.4f}, AUC: {roc_auc:.4f}")
+    with open(path, "w") as f:
+        json.dump(record, f)
+    print(f"seed {seed} fold {fold}: {d} features, "
+          f"accuracy {record['models']['RGS']['Accuracy']:.4f}, selection {select_s:.0f}s")
+    return record
 
-    # === SAVE PREDICTIONS ===
-    fold_df = pd.DataFrame({
-        "y_true": y_test,
-        "y_pred": y_pred,
-        "y_score": y_score
-    })
-    fold_df.to_csv(fold_pred_path, index=False)
 
-    # === SAVE METRICS ===
-    metrics_df = pd.DataFrame({
-        "Accuracy": [acc],
-        "F1": [f1],
-        "Precision": [prec],
-        "Recall": [rec],
-        "Specificity": [spec],
-        "Kappa": [kappa],
-        "ROC_AUC": [roc_auc]
-    })
-    metrics_df.to_csv(fold_metric_path, index=False)
+records = []
+for seed in SEEDS:
+    skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=seed)
+    for fold, (train_idx, test_idx) in enumerate(skf.split(X, y), 1):
+        records.append(run_fold(seed, fold, train_idx, test_idx))
 
-    print(f"✅ Saved predictions to {fold_pred_path}")
-    print(f"✅ Saved metrics to {fold_metric_path}")
+rows = pd.DataFrame([dict(Seed=r["seed"], Fold=r["fold"], Model=m, Features=r["n_features"],
+                          Select_s=r["select_s"], **v)
+                     for r in records for m, v in r["models"].items()])
+rows.to_csv(os.path.join(results_dir, "per_fold.csv"), index=False)
 
-# === AGGREGATE RESULTS ===
-fold_files = sorted(glob.glob(os.path.join(results_dir, "fold_*_metrics.csv")))
-print(f"\n🔁 Found {len(fold_files)} saved folds. Aggregating...")
+# mean and SD over folds, for each seed; then across seeds
+by_seed = rows.drop(columns="Fold").groupby(["Model", "Seed"]).mean()
+rows.drop(columns="Fold").groupby(["Model", "Seed"]).agg(["mean", "std"]).to_csv(
+    os.path.join(results_dir, "summary_by_seed.csv"))
+by_seed.groupby("Model").agg(["mean", "std"]).to_csv(
+    os.path.join(results_dir, "summary_across_seeds.csv"))
 
-all_y_true, all_y_pred, all_y_scores = [], [], []
-all_metrics = []
+# corrected resampled t-test (seeds averaged inside each fold number) + Holm
+acc = rows.groupby(["Model", "Fold"])["Accuracy"].mean().unstack().T
+ratio = np.mean([r["n_test"] / r["n_train"] for r in records])
+tests = []
+for m in acc.columns.drop("RGS"):
+    diff = acc["RGS"] - acc[m]
+    se = np.sqrt((1 / N_SPLITS + ratio) * diff.var())
+    half = stats.t.ppf(0.975, N_SPLITS - 1) * se
+    p = 2 * stats.t.sf(abs(diff.mean() / se), N_SPLITS - 1) if se > 0 else np.nan
+    tests.append(dict(vs=m, diff=diff.mean(), ci_low=diff.mean() - half,
+                      ci_high=diff.mean() + half, p_raw=p))
+tests = pd.DataFrame(tests).sort_values("p_raw")
+tests["p_holm"] = np.minimum(1, np.maximum.accumulate(
+    tests["p_raw"] * np.arange(len(tests), 0, -1)))
+tests.to_csv(os.path.join(results_dir, "tests.csv"), index=False)
 
-for i in range(1, len(fold_files)+1):
-    pred_path = os.path.join(results_dir, f"fold_{i}.csv")
-    metric_path = os.path.join(results_dir, f"fold_{i}_metrics.csv")
+# how similar are the features chosen by different seeds? (same fold number)
+jaccard = []
+for fold in range(1, N_SPLITS + 1):
+    sets = [set(r["selected"]) for r in records if r["fold"] == fold]
+    jaccard += [len(a & b) / max(1, len(a | b)) for a, b in itertools.combinations(sets, 2)]
 
-    if not os.path.exists(pred_path) or not os.path.exists(metric_path):
-        continue
-
-    df_pred = pd.read_csv(pred_path)
-    df_metrics = pd.read_csv(metric_path)
-
-    all_y_true.extend(df_pred["y_true"])
-    all_y_pred.extend(df_pred["y_pred"])
-    all_y_scores.extend(df_pred["y_score"])
-    all_metrics.append(df_metrics.iloc[0])
-
-# === SUMMARY METRICS ===
-metric_df = pd.DataFrame(all_metrics)
-metric_df.to_csv(os.path.join(results_dir, "fold_metrics.csv"), index=False)
-
-metric_mean = metric_df.mean()
-metric_std = metric_df.std()
-summary_df = pd.DataFrame({
-    "Mean": metric_mean,
-    "Std": metric_std
-})
-summary_df.to_csv(os.path.join(results_dir, "metrics_summary.csv"))
-print("\n📊 Saved metrics summary.")
-
-# === CONFUSION MATRIX ===
-agg_cm = confusion_matrix(all_y_true, all_y_pred)
-plt.figure(figsize=(6,5))
-sns.heatmap(agg_cm, annot=True, fmt='d', cmap='Blues')
-plt.xlabel('Predicted')
-plt.ylabel('Actual')
-plt.title('Confusion Matrix')
-plt.tight_layout()
-plt.savefig(os.path.join(results_dir, 'confusion_matrix.pdf'))
-plt.show()
-
-# === ROC CURVE ===
-fpr, tpr, _ = roc_curve(all_y_true, all_y_scores)
-roc_auc = roc_auc_score(all_y_true, all_y_scores)
-
-plt.figure(figsize=(6,5))
-plt.plot(fpr, tpr, linewidth=2, label=f'AUC = {roc_auc:.2f}')
-plt.plot([0,1], [0,1], 'k--')
-plt.xlabel('False Positive Rate')
-plt.ylabel('True Positive Rate')
-plt.title('ROC Curve')
-plt.grid(True)
-plt.legend(loc='lower right')
-plt.tight_layout()
-plt.savefig(os.path.join(results_dir, 'roc_curve.pdf'))
-plt.show()
-
-print(f"\n✅ Feature selection took {fs_time:.2f} seconds")
-print("\n✅ Confusion Matrix (Aggregated):\n", agg_cm)
-print("\n✅ ROC Curve AUC: {:.4f}".format(roc_auc))
-print("\n✅ Average Metrics Across Folds:\n", summary_df)
+print(by_seed.groupby("Model")[["Accuracy", "F1", "ROC_AUC"]].mean())
+print(tests.to_string(index=False))
+if jaccard:
+    print(f"Jaccard: {np.mean(jaccard):.3f} +/- {np.std(jaccard):.3f}")
